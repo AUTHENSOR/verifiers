@@ -22,6 +22,7 @@ import hashlib
 import io
 import json
 import logging
+import shlex
 import shutil
 import subprocess
 import sys
@@ -90,6 +91,15 @@ class Author(StrictBaseModel):
     email: str | None = None
 
 
+class Artifact(StrictBaseModel):
+    """A declared top-level ``artifacts`` entry: a path in the agent runtime, with
+    optional per-entry ``exclude`` patterns (applied relative to the artifact's root,
+    and to directory artifacts only — Harbor's semantics)."""
+
+    source: str
+    exclude: list[str] = []
+
+
 class VerifierConfig(StrictBaseModel):
     """A task's separate verifier environment, inherited from the underlying Harbor task
     (``[verifier.environment]`` when present, else a fresh copy of ``[environment]``)."""
@@ -124,11 +134,10 @@ class HarborData(TaskData):
     verifier: VerifierConfig | None = None
     """The task's separate verifier environment; None grades shared, inside the agent's
     live runtime."""
-    artifacts: list[str] = []
-    """Top-level `artifacts` source paths, transferred into the fresh verifier runtime at
-    the same absolute paths in separate mode. Entries targeting a compose sidecar
-    (`service` other than main) or declaring `exclude` patterns are rejected at load
-    time — verifiers runs no sidecars and transfers one combined tar."""
+    artifacts: list[Artifact] = []
+    """Top-level `artifacts` entries, transferred into the fresh verifier runtime at the
+    same absolute paths in separate mode. Entries targeting a compose sidecar (`service`
+    other than main) are rejected at load time — verifiers runs no sidecars."""
 
 
 class HarborTask(Task[HarborData]):
@@ -211,15 +220,22 @@ class HarborTask(Task[HarborData]):
 
     async def _transfer_artifacts(self, agent: Runtime, verifier: Runtime) -> None:
         """Copy ``/logs/artifacts`` and the declared artifacts from the agent runtime into
-        the fresh verifier runtime, at the same absolute paths, as a single tar."""
-        paths = ["/logs/artifacts", *self.data.artifacts]
+        the fresh verifier runtime, at the same absolute paths. Plain entries share one
+        combined tar; an entry with ``exclude`` patterns gets its own tar so they apply
+        relative to the artifact's root, like Harbor's per-artifact download."""
+        plain = ["/logs/artifacts"] + [
+            artifact.source for artifact in self.data.artifacts if not artifact.exclude
+        ]
+        excluded = [artifact for artifact in self.data.artifacts if artifact.exclude]
         probe = await agent.run(
             [
                 "sh",
                 "-c",
-                'for p in "$@"; do [ -e "$p" ] && printf "%s\n" "$p"; done; exit 0',
+                'for p in "$@"; do if [ -d "$p" ]; then printf "d %s\\n" "$p"; '
+                'elif [ -e "$p" ]; then printf "f %s\\n" "$p"; fi; done; exit 0',
                 "sh",
-                *paths,
+                *plain,
+                *[artifact.source for artifact in excluded],
             ],
             {},
         )
@@ -229,20 +245,66 @@ class HarborTask(Task[HarborData]):
             raise SandboxError(
                 f"artifact probe failed in the agent runtime: {probe.stderr.strip()}"
             )
-        existing = [path.strip() for path in probe.stdout.splitlines() if path.strip()]
-        if not existing:
-            return
-        created = await agent.run(
-            ["tar", "-czf", ARTIFACTS_TAR, "-C", "/"]
-            + [path.lstrip("/") for path in existing],
-            {},
-        )
+        kinds = {}
+        for line in probe.stdout.splitlines():
+            kind, _, path = line.partition(" ")
+            kinds[path] = kind
+        # Excludes on a file artifact are meaningless (Harbor ignores them too), so
+        # file sources travel with the plain entries in the combined tar.
+        combined = [path for path in plain if path in kinds] + [
+            artifact.source
+            for artifact in excluded
+            if kinds.get(artifact.source) == "f"
+        ]
+        if combined:
+            await self._transfer_tar(
+                agent,
+                verifier,
+                ARTIFACTS_TAR,
+                ["tar", "-czf", ARTIFACTS_TAR, "-C", "/"]
+                + [path.lstrip("/") for path in combined],
+                ["tar", "-xzf", ARTIFACTS_TAR, "-C", "/"],
+            )
+        for index, artifact in enumerate(
+            a for a in excluded if kinds.get(a.source) == "d"
+        ):
+            tar_path = f"/tmp/.vf-artifact-{index}.tgz"
+            await self._transfer_tar(
+                agent,
+                verifier,
+                tar_path,
+                [
+                    "tar",
+                    "-czf",
+                    tar_path,
+                    *[f"--exclude={pattern}" for pattern in artifact.exclude],
+                    "-C",
+                    artifact.source,
+                    ".",
+                ],
+                [
+                    "sh",
+                    "-c",
+                    f"mkdir -p {shlex.quote(artifact.source)} "
+                    f"&& tar -xzf {shlex.quote(tar_path)} -C {shlex.quote(artifact.source)}",
+                ],
+            )
+
+    @staticmethod
+    async def _transfer_tar(
+        agent: Runtime,
+        verifier: Runtime,
+        tar_path: str,
+        create: list[str],
+        extract: list[str],
+    ) -> None:
+        created = await agent.run(create, {})
         if created.exit_code != 0:
             raise SandboxError(
                 f"artifact archival failed in the agent runtime: {created.stderr.strip()}"
             )
-        await verifier.write(ARTIFACTS_TAR, await agent.read(ARTIFACTS_TAR))
-        extracted = await verifier.run(["tar", "-xzf", ARTIFACTS_TAR, "-C", "/"], {})
+        await verifier.write(tar_path, await agent.read(tar_path))
+        extracted = await verifier.run(extract, {})
         if extracted.exit_code != 0:
             raise SandboxError(
                 "artifact extraction failed in the verifier runtime: "
@@ -473,10 +535,12 @@ def parse_verifier(
             "isn't enforced — the verifier grades with the runtime's default network",
             task_dir.name,
         )
-    artifacts: list[str] = []
+    artifacts: list[Artifact] = []
     for entry in config.get("artifacts", []):
-        source = entry if isinstance(entry, str) else entry.get("source")
-        service = None if isinstance(entry, str) else entry.get("service")
+        if isinstance(entry, str):
+            artifacts.append(Artifact(source=entry))
+            continue
+        source, service = entry.get("source"), entry.get("service")
         if service not in (None, "main"):
             # Sidecar artifacts are pulled from a compose service's filesystem, which
             # verifiers doesn't run — fail fast instead of grading without evidence.
@@ -485,15 +549,7 @@ def parse_verifier(
                 f"{service!r}, which isn't supported (no compose sidecars); this "
                 "separate-verifier task can't run"
             )
-        if not isinstance(entry, str) and entry.get("exclude"):
-            # Excludes apply per entry, relative to the artifact's own root (Harbor
-            # tars each with `-C <source> .`); the single combined transfer tar can't
-            # reproduce that scoping, so reject rather than transfer excluded files.
-            raise ValueError(
-                f"{task_dir.name}: artifact {source!r} declares exclude patterns, "
-                "which aren't supported; this separate-verifier task can't run"
-            )
-        artifacts.append(source)
+        artifacts.append(Artifact(source=source, exclude=entry.get("exclude", [])))
     fields["artifacts"] = artifacts
     verifier_config = VerifierConfig()
     if env is not None:
