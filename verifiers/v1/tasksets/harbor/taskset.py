@@ -1,17 +1,27 @@
 """Harbor tasksets backed by Harbor Hub packages.
 
-The Harbor CLI downloads and caches each task directory. Its verifier runs in the
-same runtime the harness edited, then writes the score to
-``/logs/verifier/reward.txt``.
+The Harbor CLI downloads and caches each task directory. A task's verifier grades in the
+runtime the harness edited (shared mode) or — when the task declares
+``[verifier].environment_mode = "separate"`` or a ``[verifier.environment]`` table — in a
+fresh runtime on the same provider, with ``/logs/artifacts`` and the declared ``artifacts``
+transferred at the same absolute paths. A task-root ``pre_artifacts.sh`` (a
+Pier/DataCurve convention, not stock Harbor) runs in the agent runtime just before the
+transfer — best-effort, separate mode only — to capture the agent's work into
+``/logs/artifacts``. The score follows Harbor's read order: a separate verifier's
+``/logs/verifier/reward.json`` (its ``reward`` key) first, then
+``/logs/verifier/reward.txt``; shared mode reads ``reward.txt`` only.
 
 A pullable ``[environment].docker_image`` becomes ``TaskData.image``. Verifiers does
 not build Dockerfile-only environments, so those are rejected unless ``ignore_dockerfile``
-deliberately uses the harness runtime image. Tasks without an environment also use that
-image unless ``require_image`` is set.
+deliberately uses the harness runtime image; the same no-build policy rejects a
+``[verifier.environment]`` that Harbor would build from ``tests/Dockerfile``. Tasks without
+an environment also use that image unless ``require_image`` is set.
 """
 
 import hashlib
 import io
+import json
+import logging
 import shutil
 import subprocess
 import sys
@@ -21,18 +31,23 @@ import tomllib
 from collections.abc import Iterator
 from functools import lru_cache
 from pathlib import Path
+from typing import Any, cast
 
 from pydantic import Field
 
 from verifiers.v1.decorators import reward
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.runtimes import Runtime
+from verifiers.v1.runtimes import Runtime, RuntimeConfig, make_runtime
 from verifiers.v1.task import Task, TaskData, TaskResources, TaskTimeout
 from verifiers.v1.taskset import Taskset, TasksetConfig
 from verifiers.v1.types import StrictBaseModel
 
+logger = logging.getLogger(__name__)
+
 CACHE = Path.home() / ".cache" / "harbor"
 HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
+ARTIFACTS_TAR = "/tmp/.vf-artifacts.tgz"
+PRE_ARTIFACTS = "/tmp/.vf-pre-artifacts.sh"
 
 
 class HarborConfig(TasksetConfig):
@@ -90,16 +105,42 @@ class HarborData(TaskData):
     task_dir: str = Field("", exclude=True)
     """Host path to the task dir; used to stage tests/ to verify, not serialized."""
     verifier_env: dict[str, str] = {}
-    """Raw [verifier.env] entries (literals or `${VAR}`/`${VAR:-default}` templates).
-    Resolved against the host environment at scoring time, like `harbor run` — so a
+    """Raw [verifier.env] entries (literals or `${VAR}`/`${VAR:-default}` templates) — plus
+    [verifier.environment].env entries in separate mode, which [verifier.env] overrides on
+    conflict. Resolved against the host environment at scoring time, like `harbor run` — so a
     verifier that needs judge API keys or configuration actually receives them."""
+    separate_verifier: bool = False
+    """Grade in a fresh runtime (Harbor's separate verifier environment) instead of the
+    agent's live runtime."""
+    verifier_image: str | None = None
+    """[verifier.environment].docker_image; None = a fresh copy of the task's own image."""
+    verifier_resources: TaskResources = TaskResources()
+    """[verifier.environment] resource requests, applied over the agent runtime's config."""
+    verifier_workdir: str | None = None
+    """[verifier.environment].workdir, if declared."""
+    artifacts: list[str] = []
+    """Top-level `artifacts` source paths (main service only), transferred into the fresh
+    verifier runtime at the same absolute paths in separate mode."""
 
 
 class HarborTask(Task[HarborData]):
-    """Stage and run Harbor's verifier inside the task's live runtime."""
+    """Stage and run Harbor's verifier — in the task's live runtime (shared mode), or in
+    a fresh runtime on the same provider (separate mode)."""
 
     @reward(weight=1.0)
     async def solved(self, runtime: Runtime) -> float:
+        if not self.data.separate_verifier:
+            return await self._grade(runtime)
+        verifier = make_runtime(verifier_runtime_config(runtime, self.data))
+        await verifier.start()
+        try:
+            await self._pre_artifacts(runtime)
+            await self._transfer_artifacts(runtime, verifier)
+            return await self._grade(verifier)
+        finally:
+            await verifier.stop()
+
+    async def _grade(self, runtime: Runtime) -> float:
         await runtime.write(
             "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
         )
@@ -114,11 +155,84 @@ class HarborTask(Task[HarborData]):
         await runtime.run(
             ["sh", "-c", "cd /tests && bash test.sh"], verifier_env(self.data)
         )
+        return await self._read_reward(runtime)
+
+    async def _read_reward(self, runtime: Runtime) -> float:
+        """Harbor's read order: a separate verifier's ``reward.json`` (its ``reward``
+        key) first, then ``reward.txt``. Shared mode reads ``reward.txt`` only — shared
+        datasets may write sub-scores to ``reward.json`` next to their 0/1 signal."""
+        if self.data.separate_verifier:
+            try:
+                data = json.loads(await runtime.read("/logs/verifier/reward.json"))
+                return float(data["reward"])
+            except (SandboxError, OSError, KeyError, ValueError):
+                pass
         try:
             reward = (await runtime.read("/logs/verifier/reward.txt")).decode().strip()
             return float(reward or 0)
         except (SandboxError, OSError, ValueError):
             return 0.0
+
+    async def _pre_artifacts(self, agent: Runtime) -> None:
+        """Run a task-root ``pre_artifacts.sh`` in the agent runtime so it can capture
+        the agent's work into ``/logs/artifacts`` before the transfer. Best-effort: a
+        failure just grades the base state."""
+        script = Path(self.data.task_dir) / "pre_artifacts.sh"
+        if not script.is_file():
+            return
+        await agent.write(PRE_ARTIFACTS, script.read_bytes())
+        result = await agent.run(["bash", PRE_ARTIFACTS], {})
+        if result.exit_code != 0:
+            logger.warning(
+                "%s: pre_artifacts.sh exited %d — grading the base state: %s",
+                self.data.name,
+                result.exit_code,
+                result.stderr.strip(),
+            )
+
+    async def _transfer_artifacts(self, agent: Runtime, verifier: Runtime) -> None:
+        """Copy ``/logs/artifacts`` and the declared artifacts from the agent runtime into
+        the fresh verifier runtime, at the same absolute paths, as a single tar."""
+        paths = ["/logs/artifacts", *self.data.artifacts]
+        probe = await agent.run(
+            [
+                "sh",
+                "-c",
+                'for p in "$@"; do [ -e "$p" ] && printf "%s\n" "$p"; done; exit 0',
+                "sh",
+                *paths,
+            ],
+            {},
+        )
+        existing = [path.strip() for path in probe.stdout.splitlines() if path.strip()]
+        if not existing:
+            return
+        await agent.run(
+            ["tar", "-czf", ARTIFACTS_TAR, "-C", "/"]
+            + [path.lstrip("/") for path in existing],
+            {},
+        )
+        await verifier.write(ARTIFACTS_TAR, await agent.read(ARTIFACTS_TAR))
+        await verifier.run(["tar", "-xzf", ARTIFACTS_TAR, "-C", "/"], {})
+
+
+def verifier_runtime_config(runtime: Runtime, data: HarborData) -> RuntimeConfig:
+    """The config for a separate verifier runtime: a fresh copy of the agent runtime's
+    resolved config (``runtime.info``), re-pointed at the declared verifier image,
+    resources, and workdir."""
+    info = runtime.info
+    if "image" not in type(info).model_fields:
+        raise ValueError(
+            f"task {data.name!r} declares a separate verifier environment, which needs a "
+            f"container runtime (docker, prime, modal) — the {info.type!r} runtime has none"
+        )
+    updates: dict[str, Any] = {"id": None}
+    if data.verifier_image is not None:
+        updates["image"] = data.verifier_image
+    updates.update(data.verifier_resources.model_dump(exclude_none=True))
+    if data.verifier_workdir is not None:
+        updates["workdir"] = data.verifier_workdir
+    return cast(RuntimeConfig, info.model_copy(update=updates))
 
 
 def harbor_cli() -> str:
@@ -272,6 +386,71 @@ def parse_resources(env: dict, multiplier: float = 1.0) -> TaskResources:
     )
 
 
+def parse_verifier(
+    task_dir: Path, config: dict, harbor_config: HarborConfig
+) -> dict[str, Any]:
+    """HarborData fields for Harbor's shared/separate verifier modes.
+
+    Mode resolution mirrors Harbor: an explicit ``[verifier].environment_mode`` wins, a
+    ``[verifier.environment]`` table implies ``"separate"``, otherwise the verifier is
+    shared. A separate verifier without ``[verifier.environment]`` is a fresh copy of the
+    task's ``[environment]`` (no ``verifier_image`` override)."""
+    verifier = config.get("verifier", {})
+    env = verifier.get("environment")
+    mode = verifier.get("environment_mode")
+    if mode not in (None, "shared", "separate"):
+        raise ValueError(
+            f"{task_dir.name}: invalid [verifier].environment_mode {mode!r} "
+            "(expected 'shared' or 'separate')"
+        )
+    if mode == "shared" and env is not None:
+        raise ValueError(
+            f"{task_dir.name}: [verifier.environment] requires a separate verifier "
+            '(environment_mode = "separate", or no explicit mode, which it implies)'
+        )
+    fields: dict[str, Any] = {"verifier_env": verifier.get("env", {})}
+    if mode != "separate" and env is None:
+        return fields
+    fields["separate_verifier"] = True
+    artifacts: list[str] = []
+    for entry in config.get("artifacts", []):
+        source = entry if isinstance(entry, str) else entry.get("source")
+        service = None if isinstance(entry, str) else entry.get("service")
+        if service in (None, "main"):
+            artifacts.append(source)
+        else:
+            logger.warning(
+                "%s: skipping artifact %r — compose sidecar (service %r) artifacts "
+                "aren't supported",
+                task_dir.name,
+                source,
+                service,
+            )
+    fields["artifacts"] = artifacts
+    if env is None:
+        return fields
+    if image := env.get("docker_image"):
+        fields["verifier_image"] = image
+    elif (task_dir / "tests" / "Dockerfile").exists():
+        # Harbor would build the verifier env from tests/Dockerfile. Verifiers never
+        # builds images, so reject unless the task's image is explicitly accepted.
+        if not harbor_config.ignore_dockerfile:
+            raise ValueError(
+                f"{task_dir.name}: [verifier.environment] has no docker_image, so Harbor "
+                "would build it from tests/Dockerfile — building Dockerfiles isn't "
+                "supported, so this task can't run. Pass --taskset.ignore-dockerfile to "
+                "grade it on the task's image instead."
+            )
+    fields["verifier_resources"] = parse_resources(
+        env, harbor_config.resource_multiplier
+    )
+    if workdir := env.get("workdir"):
+        fields["verifier_workdir"] = workdir
+    # [verifier.environment].env reaches test.sh too; [verifier.env] wins on conflict.
+    fields["verifier_env"] = {**env.get("env", {}), **fields["verifier_env"]}
+    return fields
+
+
 def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborData:
     config = tomllib.loads((task_dir / "task.toml").read_text())
     task, meta = config.get("task", {}), config.get("metadata", {})
@@ -312,7 +491,7 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         category=meta.get("category"),
         tags=meta.get("tags", []),
         task_dir=str(task_dir),
-        verifier_env=config.get("verifier", {}).get("env", {}),
+        **parse_verifier(task_dir, config, harbor_config),
     )
 
 
