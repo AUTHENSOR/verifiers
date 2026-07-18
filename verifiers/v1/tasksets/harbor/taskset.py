@@ -148,7 +148,8 @@ class HarborTask(Task[HarborData]):
             [
                 "sh",
                 "-c",
-                "mkdir -p /logs/verifier /tests && tar -xzf /tmp/tests.tgz -C /tests",
+                "mkdir -p /logs/verifier && rm -rf /tests && mkdir -p /tests "
+                "&& tar -xzf /tmp/tests.tgz -C /tests",
             ],
             {},
         )
@@ -420,6 +421,14 @@ def parse_verifier(
     fields: dict[str, Any] = {"verifier_env": verifier.get("env", {})}
     if mode != "separate" and env is None:
         return fields
+    if verifier.get("collect"):
+        # Collect hooks snapshot compose-service state into artifacts. Verifiers runs
+        # single-container tasks, so a separate verifier that needs them can't be
+        # graded faithfully — fail fast instead of silently grading without evidence.
+        raise ValueError(
+            f"{task_dir.name}: [[verifier.collect]] hooks aren't supported (they need "
+            "compose sidecars); a separate-verifier task that declares them can't run"
+        )
     fields["separate_verifier"] = True
     artifacts: list[str] = []
     for entry in config.get("artifacts", []):
