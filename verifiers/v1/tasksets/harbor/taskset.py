@@ -119,8 +119,9 @@ class HarborData(TaskData):
     verifier_workdir: str | None = None
     """[verifier.environment].workdir, if declared."""
     artifacts: list[str] = []
-    """Top-level `artifacts` source paths (main service only), transferred into the fresh
-    verifier runtime at the same absolute paths in separate mode."""
+    """Top-level `artifacts` source paths, transferred into the fresh verifier runtime at
+    the same absolute paths in separate mode. Entries targeting a compose sidecar
+    (`service` other than main) are rejected at load time — verifiers runs no sidecars."""
 
 
 class HarborTask(Task[HarborData]):
@@ -434,16 +435,15 @@ def parse_verifier(
     for entry in config.get("artifacts", []):
         source = entry if isinstance(entry, str) else entry.get("source")
         service = None if isinstance(entry, str) else entry.get("service")
-        if service in (None, "main"):
-            artifacts.append(source)
-        else:
-            logger.warning(
-                "%s: skipping artifact %r — compose sidecar (service %r) artifacts "
-                "aren't supported",
-                task_dir.name,
-                source,
-                service,
+        if service not in (None, "main"):
+            # Sidecar artifacts are pulled from a compose service's filesystem, which
+            # verifiers doesn't run — fail fast instead of grading without evidence.
+            raise ValueError(
+                f"{task_dir.name}: artifact {source!r} targets compose service "
+                f"{service!r}, which isn't supported (no compose sidecars); this "
+                "separate-verifier task can't run"
             )
+        artifacts.append(source)
     fields["artifacts"] = artifacts
     if env is None:
         return fields
