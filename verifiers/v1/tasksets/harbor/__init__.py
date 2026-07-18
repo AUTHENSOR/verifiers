@@ -3,6 +3,13 @@ from verifiers.v1.tasksets.harbor.taskset import (
     HarborData,
     HarborTask,
     HarborTaskset,
+    VerifierConfig,
 )
 
-__all__ = ["HarborConfig", "HarborData", "HarborTask", "HarborTaskset"]
+__all__ = [
+    "HarborConfig",
+    "HarborData",
+    "HarborTask",
+    "HarborTaskset",
+    "VerifierConfig",
+]
