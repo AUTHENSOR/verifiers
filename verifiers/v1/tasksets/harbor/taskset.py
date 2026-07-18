@@ -127,7 +127,8 @@ class HarborData(TaskData):
     artifacts: list[str] = []
     """Top-level `artifacts` source paths, transferred into the fresh verifier runtime at
     the same absolute paths in separate mode. Entries targeting a compose sidecar
-    (`service` other than main) are rejected at load time — verifiers runs no sidecars."""
+    (`service` other than main) or declaring `exclude` patterns are rejected at load
+    time — verifiers runs no sidecars and transfers one combined tar."""
 
 
 class HarborTask(Task[HarborData]):
@@ -483,6 +484,14 @@ def parse_verifier(
                 f"{task_dir.name}: artifact {source!r} targets compose service "
                 f"{service!r}, which isn't supported (no compose sidecars); this "
                 "separate-verifier task can't run"
+            )
+        if not isinstance(entry, str) and entry.get("exclude"):
+            # Excludes apply per entry, relative to the artifact's own root (Harbor
+            # tars each with `-C <source> .`); the single combined transfer tar can't
+            # reproduce that scoping, so reject rather than transfer excluded files.
+            raise ValueError(
+                f"{task_dir.name}: artifact {source!r} declares exclude patterns, "
+                "which aren't supported; this separate-verifier task can't run"
             )
         artifacts.append(source)
     fields["artifacts"] = artifacts
