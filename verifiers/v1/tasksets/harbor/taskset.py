@@ -132,8 +132,8 @@ class HarborTask(Task[HarborData]):
         if not self.data.separate_verifier:
             return await self._grade(runtime)
         verifier = make_runtime(verifier_runtime_config(runtime, self.data))
-        await verifier.start()
         try:
+            await verifier.start()
             await self._pre_artifacts(runtime)
             await self._transfer_artifacts(runtime, verifier)
             return await self._grade(verifier)
@@ -165,7 +165,7 @@ class HarborTask(Task[HarborData]):
             try:
                 data = json.loads(await runtime.read("/logs/verifier/reward.json"))
                 return float(data["reward"])
-            except (SandboxError, OSError, KeyError, ValueError):
+            except (SandboxError, OSError, KeyError, TypeError, ValueError):
                 pass
         try:
             reward = (await runtime.read("/logs/verifier/reward.txt")).decode().strip()
@@ -207,13 +207,22 @@ class HarborTask(Task[HarborData]):
         existing = [path.strip() for path in probe.stdout.splitlines() if path.strip()]
         if not existing:
             return
-        await agent.run(
+        created = await agent.run(
             ["tar", "-czf", ARTIFACTS_TAR, "-C", "/"]
             + [path.lstrip("/") for path in existing],
             {},
         )
+        if created.exit_code != 0:
+            raise SandboxError(
+                f"artifact archival failed in the agent runtime: {created.stderr.strip()}"
+            )
         await verifier.write(ARTIFACTS_TAR, await agent.read(ARTIFACTS_TAR))
-        await verifier.run(["tar", "-xzf", ARTIFACTS_TAR, "-C", "/"], {})
+        extracted = await verifier.run(["tar", "-xzf", ARTIFACTS_TAR, "-C", "/"], {})
+        if extracted.exit_code != 0:
+            raise SandboxError(
+                "artifact extraction failed in the verifier runtime: "
+                f"{extracted.stderr.strip()}"
+            )
 
 
 def verifier_runtime_config(runtime: Runtime, data: HarborData) -> RuntimeConfig:
