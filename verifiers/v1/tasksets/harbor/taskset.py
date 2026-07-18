@@ -107,9 +107,14 @@ class VerifierConfig(StrictBaseModel):
     image: str | None = None
     """[verifier.environment].docker_image; None = a fresh copy of the task's own image."""
     resources: TaskResources = TaskResources()
-    """[verifier.environment] resource requests, applied over the agent runtime's config."""
+    """[verifier.environment] resource requests. A present table replaces the task's
+    [environment] wholesale: fields it omits fall back to the runtime default (or a
+    cli/toml override), never to the agent task's requests."""
     workdir: str | None = None
     """[verifier.environment].workdir, if declared."""
+    fresh_copy: bool = False
+    """No [verifier.environment] table: the verifier env is a fresh copy of
+    [environment] and does inherit the task's image/resources."""
 
 
 class HarborData(TaskData):
@@ -151,7 +156,9 @@ class HarborTask(Task[HarborData]):
             return await self._grade(runtime)
         # TODO: port the separate verifier runtime into a judge env once multi-agent lands.
         verifier = make_runtime(
-            verifier_runtime_config(runtime, verifier_data, self.data.name)
+            verifier_runtime_config(
+                runtime, verifier_data, self.data.resources, self.data.name
+            )
         )
         try:
             await verifier.start()
@@ -313,7 +320,10 @@ class HarborTask(Task[HarborData]):
 
 
 def verifier_runtime_config(
-    runtime: Runtime, verifier: VerifierConfig, task_name: str | None
+    runtime: Runtime,
+    verifier: VerifierConfig,
+    task_resources: TaskResources,
+    task_name: str | None,
 ) -> RuntimeConfig:
     """The config for a separate verifier runtime: a fresh copy of the agent runtime's
     resolved config (``runtime.info``), re-pointed at the declared verifier image,
@@ -325,6 +335,20 @@ def verifier_runtime_config(
             f"container runtime (docker, prime, modal) — the {info.type!r} runtime has none"
         )
     updates: dict[str, Any] = {"id": None}
+    if not verifier.fresh_copy:
+        # A present [verifier.environment] replaces the task's [environment] wholesale
+        # (Harbor), so resources it omits are not inherited from the agent task. A field
+        # whose value matches the task's declared resources was task-set — reset it to
+        # the runtime default. A mismatch means cli/toml set it; that keeps winning.
+        for field in ("cpu", "memory", "gpu", "disk"):
+            spec = type(info).model_fields.get(field)
+            task_value = getattr(task_resources, field)
+            if (
+                spec is not None
+                and task_value is not None
+                and getattr(info, field) == task_value
+            ):
+                updates[field] = spec.default
     if verifier.image is not None:
         updates["image"] = verifier.image
     updates.update(verifier.resources.model_dump(exclude_none=True))
@@ -551,7 +575,7 @@ def parse_verifier(
             )
         artifacts.append(Artifact(source=source, exclude=entry.get("exclude", [])))
     fields["artifacts"] = artifacts
-    verifier_config = VerifierConfig()
+    verifier_config = VerifierConfig(fresh_copy=True)
     if env is not None:
         image = env.get("docker_image")
         if image is None and (task_dir / "tests" / "Dockerfile").exists():
