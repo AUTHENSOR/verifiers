@@ -222,6 +222,12 @@ class HarborTask(Task[HarborData]):
             ],
             {},
         )
+        # The probe always exits 0 when it runs, so a nonzero exit means the agent
+        # runtime couldn't exec at all — fail loudly rather than grade a clean slate.
+        if probe.exit_code != 0:
+            raise SandboxError(
+                f"artifact probe failed in the agent runtime: {probe.stderr.strip()}"
+            )
         existing = [path.strip() for path in probe.stdout.splitlines() if path.strip()]
         if not existing:
             return
