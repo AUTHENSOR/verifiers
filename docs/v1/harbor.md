@@ -70,18 +70,9 @@ resource_multiplier = 2.0
 
 The `timeout_multiplier` multiplies both the agent and verifier timeout, while the `resource_multiplier` multiplies the task's CPU, memory and disk space. You might want to use these multipliers when the tasks set too tight limits and/or the agent is slow.
 
-## Verifier environments
-
-Harbor tasks grade either in the runtime the agent used (shared, the default) or in a fresh one (separate), declared per task in `task.toml` via `[verifier].environment_mode` or the mere presence of a `[verifier.environment]` table. verifiers follows each task's declaration automatically — there are no new knobs.
-
-In separate mode, grading runs in a fresh container/sandbox on the same runtime provider: a new runtime is started from the agent runtime's resolved config, re-pointed at `[verifier.environment].docker_image` (applying any declared `cpus`/`memory_mb`/`storage_mb`/`gpus`/`workdir`) or, without one, at the task's own image — Harbor's "fresh copy of `[environment]`". `tests/` is staged from the host as in shared mode; Harbor would instead bake it into an image built from `tests/Dockerfile`, and since verifiers never builds images, a `[verifier.environment]` without `docker_image` is rejected when `tests/Dockerfile` exists, unless `ignore_dockerfile` (then the verifier runs on the task's image — equivalent to Harbor's built verifier image when `tests/Dockerfile` merely does `FROM` the task image plus a COPY of `tests/`, as DeepSWE-style tasks do, since the host `tests/` is staged into the fresh copy anyway). Before grading, a task-root `pre_artifacts.sh` (a Pier/DataCurve convention, not stock Harbor) runs in the agent runtime if present — best-effort, separate mode only — so it can capture the agent's work into `/logs/artifacts` (e.g. a `git diff` patch); a failure just grades the base state. Then `/logs/artifacts/` and every top-level `artifacts` entry (main service only) are copied from the agent runtime into the verifier runtime at the same absolute paths.
-
-The score follows Harbor's read order: in separate mode `/logs/verifier/reward.json` (its `reward` key) is read first, falling back to `/logs/verifier/reward.txt`. Shared mode reads `reward.txt` only — shared-mode datasets may write sub-scores to `reward.json` next to their 0/1 `reward.txt` signal, and their behavior is unchanged.
-
-Not supported: compose sidecar artifacts (an `artifacts` entry with a `service` other than `main`) and `[[verifier.collect]]`, `[verifier.environment]` network policy, multi-step tasks, and the subprocess runtime for separate-mode tasks (a container runtime — docker, prime, modal — is required).
-
 ## Shortcomings
 
 verifiers does not have parity with Harbor yet, so some features are missing and currently being worked on. The most notable missing features right now are: 
 - `no-network` support for sandbox runtimes ([Harbor Docs](https://www.harborframework.com/docs/tasks/network-policy))
+- Shared & separate verifiers ([Harbor Docs](https://www.harborframework.com/docs/tasks#verifier-environment-shared-vs-separate))
 - Multi-step tasks ([Harbor Docs](https://www.harborframework.com/docs/tasks/multi-step))
