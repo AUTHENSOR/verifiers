@@ -31,7 +31,7 @@ import tempfile
 import tomllib
 from collections.abc import Iterator
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from pydantic import Field
@@ -198,7 +198,7 @@ class HarborTask(Task[HarborData]):
                 if isinstance(data, dict):
                     if "reward" in data:
                         return float(data["reward"])
-                    if data and all(isinstance(v, int | float) for v in data.values()):
+                    if data and all(type(v) in (int, float) for v in data.values()):
                         return {key: float(value) for key, value in data.items()}
             except (SandboxError, OSError, TypeError, ValueError):
                 pass
@@ -230,10 +230,23 @@ class HarborTask(Task[HarborData]):
         the fresh verifier runtime, at the same absolute paths. Plain entries share one
         combined tar; an entry with ``exclude`` patterns gets its own tar so they apply
         relative to the artifact's root, like Harbor's per-artifact download."""
+        # The probe and tar run in the agent runtime's workdir — resolve relative
+        # sources against it first, so archiving and extraction use one absolute path.
+        workdir = PurePosixPath(getattr(agent.info, "workdir", None) or "/")
+
+        def absolute(source: str) -> str:
+            return source if source.startswith("/") else str(workdir / source)
+
         plain = ["/logs/artifacts"] + [
-            artifact.source for artifact in self.data.artifacts if not artifact.exclude
+            absolute(artifact.source)
+            for artifact in self.data.artifacts
+            if not artifact.exclude
         ]
-        excluded = [artifact for artifact in self.data.artifacts if artifact.exclude]
+        excluded = [
+            Artifact(source=absolute(artifact.source), exclude=artifact.exclude)
+            for artifact in self.data.artifacts
+            if artifact.exclude
+        ]
         probe = await agent.run(
             [
                 "sh",
@@ -578,16 +591,21 @@ def parse_verifier(
     verifier_config = VerifierConfig(fresh_copy=True)
     if env is not None:
         image = env.get("docker_image")
-        if image is None and (task_dir / "tests" / "Dockerfile").exists():
-            # Harbor would build the verifier env from tests/Dockerfile. Verifiers never
+        if image is None and not harbor_config.ignore_dockerfile:
+            # An explicit verifier env without docker_image: Harbor builds the verifier
+            # image (from tests/Dockerfile, or fails without one). Verifiers never
             # builds images, so reject unless the task's image is explicitly accepted.
-            if not harbor_config.ignore_dockerfile:
-                raise ValueError(
-                    f"{task_dir.name}: [verifier.environment] has no docker_image, so Harbor "
-                    "would build it from tests/Dockerfile — building Dockerfiles isn't "
-                    "supported, so this task can't run. Pass --taskset.ignore-dockerfile to "
-                    "grade it on the task's image instead."
-                )
+            source = (
+                " from tests/Dockerfile"
+                if (task_dir / "tests" / "Dockerfile").exists()
+                else ""
+            )
+            raise ValueError(
+                f"{task_dir.name}: [verifier.environment] has no docker_image, so Harbor "
+                f"would build the verifier image{source} — building Dockerfiles isn't "
+                "supported, so this task can't run. Pass --taskset.ignore-dockerfile to "
+                "grade it on the task's image instead."
+            )
         verifier_config = VerifierConfig(
             image=image,
             resources=parse_resources(env, harbor_config.resource_multiplier),
