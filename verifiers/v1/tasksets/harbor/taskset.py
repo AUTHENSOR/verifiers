@@ -211,7 +211,9 @@ class HarborTask(Task[HarborData]):
     async def _pre_artifacts(self, agent: Runtime) -> None:
         """Run a task-root ``pre_artifacts.sh`` in the agent runtime so it can capture
         the agent's work into ``/logs/artifacts`` before the transfer. Best-effort: a
-        failure just grades the base state."""
+        nonzero exit warns and continues — ``/logs/artifacts`` is also the agent's own
+        publish directory, so whatever exists still transfers; a hook that produced
+        nothing just grades the base state."""
         script = Path(self.data.task_dir) / "pre_artifacts.sh"
         if not script.is_file():
             return
@@ -219,7 +221,7 @@ class HarborTask(Task[HarborData]):
         result = await agent.run(["bash", PRE_ARTIFACTS], {})
         if result.exit_code != 0:
             logger.warning(
-                "%s: pre_artifacts.sh exited %d — grading the base state: %s",
+                "%s: pre_artifacts.sh exited %d — grading whatever artifacts exist: %s",
                 self.data.name,
                 result.exit_code,
                 result.stderr.strip(),
