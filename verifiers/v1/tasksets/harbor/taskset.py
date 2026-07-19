@@ -28,6 +28,7 @@ from verifiers.v1.errors import SandboxError
 from verifiers.v1.runtimes import Runtime, RuntimeConfig, make_runtime
 from verifiers.v1.task import Task, TaskData, TaskResources, TaskTimeout
 from verifiers.v1.taskset import Taskset, TasksetConfig
+from verifiers.v1.trace import Trace
 from verifiers.v1.types import StrictBaseModel
 
 logger = logging.getLogger(__name__)
@@ -119,26 +120,41 @@ class HarborData(TaskData):
 class HarborTask(Task[HarborData]):
     """Stage and run a Harbor verifier."""
 
-    @reward(weight=1.0)
-    async def solved(self, runtime: Runtime) -> float | dict[str, float]:
+    def scoring_runtime_config(self, runtime: Runtime) -> RuntimeConfig | None:
         verifier_data = self.data.verifier
         if verifier_data is None:
-            return await self._grade(runtime)
-        # TODO: port the separate verifier runtime into a judge env once multi-agent lands.
-        verifier = make_runtime(
-            verifier_runtime_config(
-                runtime, verifier_data, self.data.resources, self.data.name
-            )
+            return None
+        return verifier_runtime_config(
+            runtime, verifier_data, self.data.resources, self.data.name
         )
+
+    async def score(
+        self,
+        trace: Trace,
+        runtime: Runtime | None = None,
+        scoring_runtime_config: RuntimeConfig | None = None,
+    ) -> None:
+        if self.data.verifier is None or runtime is None:
+            await super().score(trace, runtime)
+            return
+        config = scoring_runtime_config or self.scoring_runtime_config(runtime)
+        assert config is not None
+        await self._pre_artifacts(runtime)
+        archives = await self._collect_artifacts(runtime)
+        await runtime.stop_confirmed()
+        verifier = make_runtime(config, name=f"{runtime.name}-verifier")
         try:
             await verifier.start()
-            return await self._grade(verifier, runtime)
+            await self._prepare_verifier(verifier, archives)
+            await super().score(trace, verifier)
         finally:
             await verifier.stop()
 
-    async def _grade(
-        self, runtime: Runtime, agent: Runtime | None = None
-    ) -> float | dict[str, float]:
+    async def _prepare_verifier(
+        self,
+        runtime: Runtime,
+        archives: list[tuple[str, bytes, list[str]]],
+    ) -> None:
         await runtime.write(
             "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
         )
@@ -151,9 +167,19 @@ class HarborTask(Task[HarborData]):
             ],
             {},
         )
-        if agent is not None:
-            await self._pre_artifacts(agent)
-            await self._transfer_artifacts(agent, runtime)
+        for tar_path, data, extract in archives:
+            await runtime.write(tar_path, data)
+            extracted = await runtime.run(extract, {})
+            if extracted.exit_code != 0:
+                raise SandboxError(
+                    "artifact extraction failed in the verifier runtime: "
+                    f"{extracted.stderr.strip()}"
+                )
+
+    @reward(weight=1.0)
+    async def solved(self, runtime: Runtime) -> float | dict[str, float]:
+        if self.data.verifier is None:
+            await self._prepare_verifier(runtime, [])
         await runtime.run(
             ["sh", "-c", "cd /tests && bash test.sh"], verifier_env(self.data)
         )
@@ -193,8 +219,10 @@ class HarborTask(Task[HarborData]):
                 result.stderr.strip(),
             )
 
-    async def _transfer_artifacts(self, agent: Runtime, verifier: Runtime) -> None:
-        """Restore agent artifacts at their original paths in the verifier."""
+    async def _collect_artifacts(
+        self, agent: Runtime
+    ) -> list[tuple[str, bytes, list[str]]]:
+        """Snapshot agent artifacts for restoration after confirmed teardown."""
         workdir = PurePosixPath(getattr(agent.info, "workdir", None) or "/")
         artifacts = []
         for artifact in self.data.artifacts:
@@ -233,60 +261,57 @@ class HarborTask(Task[HarborData]):
             for artifact in excluded
             if kinds.get(artifact.source) == "f"
         ]
+        archives = []
         if combined:
-            await self._transfer_tar(
-                agent,
-                verifier,
-                ARTIFACTS_TAR,
-                ["tar", "-czf", ARTIFACTS_TAR, "-C", "/", "--"]
-                + [(path.lstrip("/") or ".") for path in combined],
-                ["tar", "-xzf", ARTIFACTS_TAR, "-C", "/"],
+            archives.append(
+                await self._archive_tar(
+                    agent,
+                    ARTIFACTS_TAR,
+                    ["tar", "-czf", ARTIFACTS_TAR, "-C", "/", "--"]
+                    + [(path.lstrip("/") or ".") for path in combined],
+                    ["tar", "-xzf", ARTIFACTS_TAR, "-C", "/"],
+                )
             )
         for index, artifact in enumerate(
             a for a in excluded if kinds.get(a.source) == "d"
         ):
             tar_path = f"/tmp/.vf-artifact-{index}.tgz"
-            await self._transfer_tar(
-                agent,
-                verifier,
-                tar_path,
-                [
-                    "tar",
-                    "-czf",
+            archives.append(
+                await self._archive_tar(
+                    agent,
                     tar_path,
-                    *[f"--exclude={pattern}" for pattern in artifact.exclude],
-                    "-C",
-                    artifact.source,
-                    ".",
-                ],
-                [
-                    "sh",
-                    "-c",
-                    f"mkdir -p {shlex.quote(artifact.source)} "
-                    f"&& tar -xzf {shlex.quote(tar_path)} -C {shlex.quote(artifact.source)}",
-                ],
+                    [
+                        "tar",
+                        "-czf",
+                        tar_path,
+                        *[f"--exclude={pattern}" for pattern in artifact.exclude],
+                        "-C",
+                        artifact.source,
+                        ".",
+                    ],
+                    [
+                        "sh",
+                        "-c",
+                        f"mkdir -p {shlex.quote(artifact.source)} "
+                        f"&& tar -xzf {shlex.quote(tar_path)} -C {shlex.quote(artifact.source)}",
+                    ],
+                )
             )
+        return archives
 
     @staticmethod
-    async def _transfer_tar(
+    async def _archive_tar(
         agent: Runtime,
-        verifier: Runtime,
         tar_path: str,
         create: list[str],
         extract: list[str],
-    ) -> None:
+    ) -> tuple[str, bytes, list[str]]:
         created = await agent.run(create, {})
         if created.exit_code != 0:
             raise SandboxError(
                 f"artifact archival failed in the agent runtime: {created.stderr.strip()}"
             )
-        await verifier.write(tar_path, await agent.read(tar_path))
-        extracted = await verifier.run(extract, {})
-        if extracted.exit_code != 0:
-            raise SandboxError(
-                "artifact extraction failed in the verifier runtime: "
-                f"{extracted.stderr.strip()}"
-            )
+        return tar_path, await agent.read(tar_path), extract
 
 
 def verifier_runtime_config(
@@ -297,10 +322,10 @@ def verifier_runtime_config(
 ) -> RuntimeConfig:
     """Derive a separate verifier runtime from the agent runtime."""
     info = runtime.info
-    if "image" not in type(info).model_fields:
+    if info.type not in ("docker", "prime"):
         raise ValueError(
             f"task {task_name!r} declares a separate verifier environment, which needs a "
-            f"container runtime (docker, prime, modal) — the {info.type!r} runtime has none"
+            f"runtime with confirmed teardown (docker or prime), not {info.type!r}"
         )
     updates: dict[str, Any] = {"id": None}
     if not verifier.fresh_copy:
