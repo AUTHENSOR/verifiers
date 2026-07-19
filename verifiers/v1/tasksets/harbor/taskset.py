@@ -238,8 +238,8 @@ class HarborTask(Task[HarborData]):
                 agent,
                 verifier,
                 ARTIFACTS_TAR,
-                ["tar", "-czf", ARTIFACTS_TAR, "-C", "/"]
-                + [path.lstrip("/") for path in combined],
+                ["tar", "-czf", ARTIFACTS_TAR, "-C", "/", "--"]
+                + [(path.lstrip("/") or ".") for path in combined],
                 ["tar", "-xzf", ARTIFACTS_TAR, "-C", "/"],
             )
         for index, artifact in enumerate(
