@@ -524,7 +524,8 @@ def parse_verifier(
             f"{task_dir.name}: [[verifier.collect]] hooks aren't supported (they need "
             "compose sidecars); a separate-verifier task that declares them can't run"
         )
-    network_sections = (verifier, env or {})
+    verifier_environment = env if env is not None else config.get("environment", {})
+    network_sections = (verifier, verifier_environment)
     if any(
         section.get("allowed_hosts")
         or section.get("network_mode") not in (None, "public")
@@ -532,7 +533,7 @@ def parse_verifier(
         for section in network_sections
     ):
         logger.warning(
-            "%s: [verifier]/[verifier.environment] declares a network policy, which "
+            "%s: the verifier configuration declares a network policy, which "
             "isn't enforced — the verifier grades with the runtime's default network",
             task_dir.name,
         )
