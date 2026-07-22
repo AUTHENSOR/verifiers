@@ -182,8 +182,11 @@ class HarborTask(Task[HarborData]):
                 [
                     "sh",
                     "-c",
-                    'for path do rm -rf -- "$path"; done',
+                    "set -e; workdir=$1; shift; "
+                    'for path do rm -rf -- "$path"; done; '
+                    'mkdir -p -- "$workdir"',
                     "sh",
+                    runtime.config.workdir,
                     *roots,
                 ],
                 {},
@@ -350,20 +353,23 @@ class HarborTask(Task[HarborData]):
                 )
             roots.append(source)
 
-            paths = [source]
+            paths: list[tuple[str, bool]]
             if kind == "directory":
                 directories.append(source)
                 manifest = f"/logs/verifier/.vf-harbor-{uuid.uuid4().hex}"
+                directory_manifest = f"{manifest}.directories"
                 listed = await runtime.run(
                     [
                         "sh",
                         "-c",
                         'find "$1" -mindepth 1 ! -type d ! -type f '
-                        '-print -quit > "$3" && [ ! -s "$3" ] && '
+                        '-print -quit > "$4" && [ ! -s "$4" ] && '
+                        'find "$1" -mindepth 1 -type d -print0 > "$3" && '
                         'find "$1" -type f -print0 > "$2"',
                         "sh",
                         source,
                         manifest,
+                        directory_manifest,
                         f"{manifest}.bad",
                     ],
                     {},
@@ -377,22 +383,42 @@ class HarborTask(Task[HarborData]):
                     raw = await runtime.read_bounded(
                         manifest, MAX_ARTIFACT_MANIFEST_BYTES
                     )
+                    directory_raw = await runtime.read_bounded(
+                        directory_manifest,
+                        MAX_ARTIFACT_MANIFEST_BYTES - len(raw),
+                    )
                 finally:
-                    await runtime.run(["rm", "-f", manifest, f"{manifest}.bad"], {})
+                    await runtime.run(
+                        [
+                            "rm",
+                            "-f",
+                            manifest,
+                            directory_manifest,
+                            f"{manifest}.bad",
+                        ],
+                        {},
+                    )
                 try:
                     paths = [
-                        value.decode()
+                        (value.decode(), False)
                         for value in raw.rstrip(b"\0").split(b"\0")
+                        if value
+                    ]
+                    paths += [
+                        (value.decode(), True)
+                        for value in directory_raw.rstrip(b"\0").split(b"\0")
                         if value
                     ]
                 except UnicodeDecodeError as exc:
                     raise SandboxError(
                         f"Harbor artifact directory {source!r} has a non-UTF-8 path"
                     ) from exc
+            else:
+                paths = [(source, False)]
 
             root = PurePosixPath(source)
             selected: list[PurePosixPath] = []
-            for path in paths:
+            for path, is_directory in paths:
                 artifact_path = PurePosixPath(path)
                 if (
                     not artifact_path.is_absolute()
@@ -418,7 +444,10 @@ class HarborTask(Task[HarborData]):
                         for pattern in artifact.exclude
                     ):
                         continue
-                selected.append(artifact_path)
+                if is_directory:
+                    directories.append(artifact_path.as_posix())
+                else:
+                    selected.append(artifact_path)
 
             if len(files) + len(selected) > MAX_ARTIFACT_FILES:
                 raise SandboxError(
