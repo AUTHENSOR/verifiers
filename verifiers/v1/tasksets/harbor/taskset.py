@@ -236,6 +236,8 @@ class HarborTask(Task[HarborData]):
         if self.data.verifier is not None:
             try:
                 data = json.loads(await runtime.read("/logs/verifier/reward.json"))
+                if type(data) in (int, float):
+                    return float(data)
                 if isinstance(data, dict):
                     reward_value = data.get("reward")
                     if type(reward_value) in (int, float):
