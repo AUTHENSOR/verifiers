@@ -352,13 +352,27 @@ class RolloutRun:
                 trace.timing.scoring.start = now
                 async with boundary(TaskError, "scoring"):
                     # Cross-trace judgement runs later, after the runtime is gone.
-                    await asyncio.wait_for(
-                        asyncio.gather(
-                            self.task.score(trace, runtime),
-                            self.harness.score(trace, runtime),
-                        ),
-                        self._scoring_timeout,
-                    )
+                    assert runtime is not None
+                    scoring_runtime = self.task.scoring_runtime(runtime)
+                    async with asyncio.timeout(self._scoring_timeout):
+                        if scoring_runtime is None:
+                            await asyncio.gather(
+                                self.task.score(trace, runtime),
+                                self.harness.score(trace, runtime),
+                            )
+                        else:
+                            if not self._owns_runtime:
+                                raise TaskError(
+                                    "separate scoring cannot replace a borrowed runtime"
+                                )
+                            if self._shared_tools:
+                                raise TaskError(
+                                    "separate scoring cannot isolate environment-owned "
+                                    "shared tool servers"
+                                )
+                            await self.harness.score(trace, runtime)
+                            async with scoring_runtime as target:
+                                await self.task.score(trace, target)
                 trace.timing.scoring.end = time.time()
         except Exception as e:
             self.fail(e)

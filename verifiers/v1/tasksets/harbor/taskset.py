@@ -1,38 +1,58 @@
 """Harbor tasksets backed by Harbor Hub packages.
 
-The Harbor CLI downloads and caches each task directory. Its verifier runs in the
-same runtime the harness edited, then writes the score to
-``/logs/verifier/reward.txt``.
-
-A pullable ``[environment].docker_image`` becomes ``TaskData.image``. Verifiers does
-not build Dockerfile-only environments, so those are rejected unless ``ignore_dockerfile``
-deliberately uses the harness runtime image. Tasks without an environment also use that
-image unless ``require_image`` is set.
+Shared verifiers grade in the agent runtime. Separate verifiers get a fresh runtime on
+the same provider, with declared artifacts restored at their original paths. Verifiers
+only supports pullable Harbor images unless ``ignore_dockerfile`` is set.
 """
 
+import asyncio
 import hashlib
 import io
+import json
+import logging
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import tomllib
-from collections.abc import Iterator
+import uuid
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from fnmatch import fnmatch
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import Field
 
 from verifiers.v1.decorators import reward
 from verifiers.v1.errors import SandboxError
-from verifiers.v1.runtimes import Runtime
+from verifiers.v1.runtimes import (
+    DockerConfig,
+    PrimeConfig,
+    Runtime,
+    RuntimeConfig,
+    make_runtime,
+)
 from verifiers.v1.task import Task, TaskData, TaskResources, TaskTimeout
 from verifiers.v1.taskset import Taskset, TasksetConfig
 from verifiers.v1.types import StrictBaseModel
 
+logger = logging.getLogger(__name__)
+
 CACHE = Path.home() / ".cache" / "harbor"
 HARBOR_INSTALL_HINT = "uv sync --python 3.12 --extra harbor"
+PRE_ARTIFACTS = "/tmp/.vf-pre-artifacts.sh"
+MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
+MAX_ARTIFACT_FILES = 10_000
+MAX_ARTIFACT_MANIFEST_BYTES = 4 * 1024 * 1024
+
+if TYPE_CHECKING:
+    from harbor.models.task.config import (
+        EnvironmentConfig,
+        TaskConfig as HarborTaskConfig,
+    )
 
 
 class HarborConfig(TasksetConfig):
@@ -75,6 +95,23 @@ class Author(StrictBaseModel):
     email: str | None = None
 
 
+class Artifact(StrictBaseModel):
+    """An artifact path and optional directory-relative exclude patterns."""
+
+    source: str
+    exclude: list[str] = []
+
+
+class VerifierConfig(StrictBaseModel):
+    """Configuration for a separate verifier runtime."""
+
+    image: str | None = None
+    resources: TaskResources = TaskResources()
+    workdir: str | None = None
+    fresh_copy: bool = False
+    network_access: bool = True
+
+
 class HarborData(TaskData):
     """Parsed ``task.toml`` metadata plus the host-side verifier directory.
 
@@ -88,37 +125,353 @@ class HarborData(TaskData):
     category: str | None = None
     tags: list[str] = []
     task_dir: str = Field("", exclude=True)
-    """Host path to the task dir; used to stage tests/ to verify, not serialized."""
+    """Host path used to stage ``tests/``; not serialized."""
     verifier_env: dict[str, str] = {}
-    """Raw [verifier.env] entries (literals or `${VAR}`/`${VAR:-default}` templates).
-    Resolved against the host environment at scoring time, like `harbor run` — so a
-    verifier that needs judge API keys or configuration actually receives them."""
+    """Unresolved Harbor verifier environment variables."""
+    verifier: VerifierConfig | None = None
+    """Separate verifier configuration; ``None`` means shared mode."""
+    artifacts: list[Artifact] = []
+    """Artifacts transferred to a separate verifier at their original paths."""
 
 
 class HarborTask(Task[HarborData]):
-    """Stage and run Harbor's verifier inside the task's live runtime."""
+    """Stage and run a Harbor verifier."""
 
-    @reward(weight=1.0)
-    async def solved(self, runtime: Runtime) -> float:
+    def scoring_runtime(
+        self, runtime: Runtime
+    ) -> AbstractAsyncContextManager[Runtime] | None:
+        if self.data.verifier is None:
+            return None
+        return self._separate_scoring_runtime(runtime)
+
+    @asynccontextmanager
+    async def _separate_scoring_runtime(
+        self, runtime: Runtime
+    ) -> AsyncIterator[Runtime]:
+        verifier_data = self.data.verifier
+        assert verifier_data is not None
+        config = verifier_runtime_config(
+            runtime, verifier_data, self.data.resources, self.data.name
+        )
+        await self._pre_artifacts(runtime)
+        with tempfile.TemporaryDirectory() as temp:
+            files, directories, roots = await self._collect_artifacts(
+                runtime, Path(temp)
+            )
+            # No verifier process starts until the agent runtime is confirmed gone.
+            await runtime.stop_confirmed()
+            verifier = make_runtime(config, name=f"{runtime.name}-verifier")
+            try:
+                await verifier.start()
+                await self._prepare_verifier(verifier, files, directories, roots)
+                yield verifier
+            finally:
+                await verifier.stop()
+
+    async def _prepare_verifier(
+        self,
+        runtime: Runtime,
+        files: list[tuple[str, Path]],
+        directories: list[str],
+        roots: list[str],
+    ) -> None:
+        await self._stage_tests(runtime)
+        if roots:
+            await run_checked(
+                runtime,
+                [
+                    "sh",
+                    "-c",
+                    'for path do rm -rf -- "$path"; done',
+                    "sh",
+                    *roots,
+                ],
+                {},
+                "Harbor artifact target cleanup",
+            )
+        directories = list(dict.fromkeys(["/logs/artifacts", *directories]))
+        await run_checked(
+            runtime,
+            ["mkdir", "-p", *directories],
+            {},
+            "Harbor artifact directory restore",
+        )
+        for path, host_path in files:
+            await runtime.write(path, await asyncio.to_thread(host_path.read_bytes))
+
+    async def _stage_tests(self, runtime: Runtime) -> None:
         await runtime.write(
             "/tmp/tests.tgz", make_tar(Path(self.data.task_dir) / "tests")
         )
-        await runtime.run(
+        await run_checked(
+            runtime,
             [
                 "sh",
                 "-c",
-                "mkdir -p /logs/verifier /tests && tar -xzf /tmp/tests.tgz -C /tests",
+                "rm -rf /logs/verifier /tests && "
+                "mkdir -p /logs/verifier /tests && "
+                "tar -xzf /tmp/tests.tgz -C /tests",
             ],
             {},
+            "Harbor verifier setup",
+        )
+
+    @reward(weight=1.0)
+    async def solved(self, runtime: Runtime) -> float | dict[str, float]:
+        if self.data.verifier is None:
+            await self._stage_tests(runtime)
+        await run_checked(
+            runtime,
+            ["test", "-f", "/tests/test.sh"],
+            {},
+            "Harbor verifier test discovery",
         )
         await runtime.run(
             ["sh", "-c", "cd /tests && bash test.sh"], verifier_env(self.data)
         )
+        return await self._read_reward(runtime)
+
+    async def _read_reward(self, runtime: Runtime) -> float | dict[str, float]:
+        """Read Harbor rewards without changing shared-mode ``reward.txt`` semantics."""
+        if self.data.verifier is not None:
+            try:
+                data = json.loads(await runtime.read("/logs/verifier/reward.json"))
+                if isinstance(data, dict):
+                    reward_value = data.get("reward")
+                    if type(reward_value) in (int, float):
+                        return float(reward_value)
+                    if data and all(type(v) in (int, float) for v in data.values()):
+                        return {key: float(value) for key, value in data.items()}
+            except (SandboxError, OSError, TypeError, ValueError):
+                pass
         try:
             reward = (await runtime.read("/logs/verifier/reward.txt")).decode().strip()
             return float(reward or 0)
         except (SandboxError, OSError, ValueError):
             return 0.0
+
+    async def _pre_artifacts(self, agent: Runtime) -> None:
+        """Run the optional, best-effort artifact capture hook."""
+        script = Path(self.data.task_dir) / "pre_artifacts.sh"
+        if not script.is_file():
+            return
+        await agent.write(PRE_ARTIFACTS, script.read_bytes())
+        result = await agent.run(["bash", PRE_ARTIFACTS], {})
+        if result.exit_code != 0:
+            logger.warning(
+                "%s: pre_artifacts.sh exited %d — grading whatever artifacts exist: %s",
+                self.data.name,
+                result.exit_code,
+                result.stderr.strip(),
+            )
+
+    def _artifacts(self, runtime: Runtime) -> list[Artifact]:
+        declared = self.data.artifacts
+        if not any(a.source.rstrip("/") == "/logs/artifacts" for a in declared):
+            declared = [Artifact(source="/logs/artifacts"), *declared]
+        workdir = PurePosixPath(runtime.config.workdir)
+        artifacts: list[Artifact] = []
+        protected = (PurePosixPath("/tests"), PurePosixPath("/logs/verifier"))
+        for artifact in declared:
+            source = PurePosixPath(artifact.source)
+            if ".." in source.parts:
+                raise ValueError(
+                    f"task {self.data.name!r} has unsafe artifact source "
+                    f"{artifact.source!r}"
+                )
+            if not source.is_absolute():
+                source = workdir / source
+            source = PurePosixPath(f"/{source.as_posix().lstrip('/')}")
+            if source == PurePosixPath("/"):
+                raise ValueError(
+                    f"task {self.data.name!r} cannot transfer the runtime root"
+                )
+            if any(
+                source == target or source in target.parents or target in source.parents
+                for target in protected
+            ):
+                raise ValueError(
+                    f"task {self.data.name!r} artifact {source.as_posix()!r} "
+                    "overlaps verifier-owned files"
+                )
+            existing = [PurePosixPath(entry.source) for entry in artifacts]
+            if any(
+                source == other or source in other.parents or other in source.parents
+                for other in existing
+            ):
+                continue
+            artifacts.append(artifact.model_copy(update={"source": source.as_posix()}))
+        return artifacts
+
+    async def _collect_artifacts(
+        self, runtime: Runtime, staging: Path
+    ) -> tuple[list[tuple[str, Path]], list[str], list[str]]:
+        """Snapshot bounded regular files for restoration after confirmed teardown."""
+        await run_checked(
+            runtime,
+            ["sh", "-c", "rm -rf /logs/verifier && mkdir -p /logs/verifier"],
+            {},
+            "Harbor artifact staging setup",
+        )
+        artifacts = self._artifacts(runtime)
+        files: list[tuple[str, Path]] = []
+        directories: list[str] = []
+        total_bytes = 0
+        for artifact in artifacts:
+            source = artifact.source
+            result = await runtime.run(
+                [
+                    "sh",
+                    "-c",
+                    'if [ -L "$1" ]; then printf unsupported; '
+                    'elif [ ! -e "$1" ]; then printf missing; '
+                    'elif [ -f "$1" ]; then printf file; '
+                    'elif [ -d "$1" ]; then printf directory; '
+                    "else printf unsupported; fi",
+                    "sh",
+                    source,
+                ],
+                {},
+            )
+            if result.exit_code:
+                detail = (result.stderr or result.stdout).strip()
+                raise SandboxError(
+                    f"Harbor artifact probe failed for {source!r}: {detail}"
+                )
+            kind = result.stdout
+            if kind == "missing":
+                continue
+            if kind not in ("file", "directory"):
+                raise SandboxError(
+                    f"Harbor artifact {source!r} must be a regular file or directory"
+                )
+
+            paths = [source]
+            if kind == "directory":
+                directories.append(source)
+                manifest = f"/logs/verifier/.vf-harbor-{uuid.uuid4().hex}"
+                listed = await runtime.run(
+                    [
+                        "sh",
+                        "-c",
+                        'find "$1" -mindepth 1 ! -type d ! -type f '
+                        '-print -quit > "$3" && [ ! -s "$3" ] && '
+                        'find "$1" -type f -print0 > "$2"',
+                        "sh",
+                        source,
+                        manifest,
+                        f"{manifest}.bad",
+                    ],
+                    {},
+                )
+                try:
+                    if listed.exit_code:
+                        raise SandboxError(
+                            f"Harbor artifact directory {source!r} must contain only "
+                            "regular files and directories"
+                        )
+                    raw = await runtime.read_bounded(
+                        manifest, MAX_ARTIFACT_MANIFEST_BYTES
+                    )
+                finally:
+                    await runtime.run(["rm", "-f", manifest, f"{manifest}.bad"], {})
+                try:
+                    paths = [
+                        value.decode()
+                        for value in raw.rstrip(b"\0").split(b"\0")
+                        if value
+                    ]
+                except UnicodeDecodeError as exc:
+                    raise SandboxError(
+                        f"Harbor artifact directory {source!r} has a non-UTF-8 path"
+                    ) from exc
+
+            root = PurePosixPath(source)
+            selected: list[PurePosixPath] = []
+            for path in paths:
+                artifact_path = PurePosixPath(path)
+                if (
+                    not artifact_path.is_absolute()
+                    or ".." in artifact_path.parts
+                    or not (artifact_path == root or root in artifact_path.parents)
+                ):
+                    raise SandboxError(
+                        f"Harbor artifact directory produced unsafe path {path!r}"
+                    )
+                if kind == "directory" and artifact.exclude:
+                    relative = artifact_path.relative_to(root).as_posix()
+                    candidates = [
+                        relative,
+                        *[
+                            parent.as_posix()
+                            for parent in PurePosixPath(relative).parents
+                            if parent.as_posix() != "."
+                        ],
+                    ]
+                    if any(
+                        fnmatch(candidate, pattern)
+                        for candidate in candidates
+                        for pattern in artifact.exclude
+                    ):
+                        continue
+                selected.append(artifact_path)
+
+            if len(files) + len(selected) > MAX_ARTIFACT_FILES:
+                raise SandboxError(
+                    f"Harbor artifacts exceed the {MAX_ARTIFACT_FILES:,} file limit"
+                )
+            for artifact_path in selected:
+                data = await runtime.read_bounded(
+                    artifact_path.as_posix(), MAX_ARTIFACT_BYTES - total_bytes
+                )
+                total_bytes += len(data)
+                host_path = staging / str(len(files))
+                await asyncio.to_thread(host_path.write_bytes, data)
+                files.append((artifact_path.as_posix(), host_path))
+        return files, directories, [artifact.source for artifact in artifacts]
+
+
+def verifier_runtime_config(
+    runtime: Runtime,
+    verifier: VerifierConfig,
+    task_resources: TaskResources,
+    task_name: str | None,
+) -> RuntimeConfig:
+    """Derive a separate verifier runtime from the agent runtime."""
+    config = runtime.config
+    if not isinstance(config, (DockerConfig, PrimeConfig)):
+        raise ValueError(
+            f"task {task_name!r} declares a separate verifier environment, which needs a "
+            f"runtime with confirmed teardown (docker or prime), not {config.type!r}"
+        )
+    updates: dict[str, Any] = {"network_access": verifier.network_access}
+    if not verifier.fresh_copy:
+        # An explicit verifier environment does not inherit task resource requests.
+        # Preserve runtime overrides unless they match the task's value exactly.
+        for field in ("cpu", "memory", "gpu", "disk"):
+            spec = type(config).model_fields.get(field)
+            task_value = getattr(task_resources, field)
+            if (
+                spec is not None
+                and task_value is not None
+                and getattr(config, field) == task_value
+            ):
+                updates[field] = spec.default
+    if verifier.image is not None:
+        updates["image"] = verifier.image
+    updates.update(verifier.resources.model_dump(exclude_none=True))
+    if verifier.workdir is not None:
+        updates["workdir"] = verifier.workdir
+    return cast(RuntimeConfig, config.model_copy(update=updates))
+
+
+async def run_checked(
+    runtime: Runtime, argv: list[str], env: dict[str, str], action: str
+) -> None:
+    result = await runtime.run(argv, env)
+    if result.exit_code:
+        detail = (result.stderr or result.stdout).strip()
+        raise SandboxError(f"{action} failed: {detail}")
 
 
 def harbor_cli() -> str:
@@ -242,38 +595,130 @@ def resolve_image(
     return None
 
 
-def size_to_mb(size: str | int | float) -> float:
-    """A Harbor size in MB, from either schema: current integer-MB fields or the
-    legacy schema-1.0 size strings ("8G", "512M", "64K")."""
-    if not isinstance(size, str):
-        return float(size)
-    scale = {"G": 1024.0, "M": 1.0, "K": 1 / 1024}.get(size.strip().upper()[-1:])
-    if scale is None:
-        raise ValueError(
-            f"invalid Harbor size {size!r}: expected a number of MB or a "
-            "'<number>[G|M|K]' string"
-        )
-    return float(size.strip()[:-1]) * scale
-
-
-def parse_resources(env: dict, multiplier: float = 1.0) -> TaskResources:
-    # Harbor's current schema reports memory/storage as integer-MB fields; the
-    # legacy schema 1.0 used size strings under `memory`/`storage`, which Harbor
-    # still migrates (datasets like senior-swe-bench are authored against it).
-    # TaskResources stores GB. A zero GPU count means no GPU request rather than
-    # the string "0".
-    memory = env.get("memory_mb") or env.get("memory")
-    disk = env.get("storage_mb") or env.get("storage")
+def parse_resources(env: "EnvironmentConfig", multiplier: float = 1.0) -> TaskResources:
+    """Convert Harbor's validated MB resources to Verifiers' GB resources."""
     return TaskResources(
-        cpu=env["cpus"] * multiplier if env.get("cpus") else None,
-        memory=size_to_mb(memory) / 1024 * multiplier if memory else None,
-        gpu=str(env["gpus"]) if env.get("gpus") else None,
-        disk=size_to_mb(disk) / 1024 * multiplier if disk else None,
+        cpu=env.cpus * multiplier if env.cpus else None,
+        memory=env.memory_mb / 1024 * multiplier if env.memory_mb else None,
+        gpu=str(env.gpus) if env.gpus else None,
+        disk=env.storage_mb / 1024 * multiplier if env.storage_mb else None,
     )
 
 
+def parse_verifier(
+    task_dir: Path, config: "HarborTaskConfig", harbor_config: HarborConfig
+) -> dict[str, Any]:
+    """Parse Harbor's shared or separate verifier configuration."""
+    from harbor.models.task.artifacts import with_convention_entry
+    from harbor.models.task.config import NetworkMode, TaskOS
+    from harbor.models.task.verifier_mode import (
+        VerifierEnvironmentMode,
+        resolve_effective_verifier_env_config,
+        resolve_task_verifier_mode,
+    )
+
+    mode = resolve_task_verifier_mode(config)
+    fields: dict[str, Any] = {"verifier_env": dict(config.verifier.env)}
+    if mode == VerifierEnvironmentMode.SHARED:
+        return fields
+    if config.verifier.collect:
+        raise ValueError(
+            f"{task_dir.name}: [[verifier.collect]] hooks aren't supported (they need "
+            "compose sidecars); a separate-verifier task that declares them can't run"
+        )
+    if config.verifier.user is not None:
+        raise ValueError(
+            f"{task_dir.name}: [verifier].user isn't supported for separate runtimes"
+        )
+
+    environment = resolve_effective_verifier_env_config(config, None)
+    if environment is None:
+        raise ValueError(f"{task_dir.name}: separate verifier environment is missing")
+    explicit_environment = config.verifier.environment is not None
+    if (
+        explicit_environment
+        and environment.docker_image is None
+        and not harbor_config.ignore_dockerfile
+    ):
+        source = (
+            " from tests/Dockerfile"
+            if (task_dir / "tests" / "Dockerfile").exists()
+            else ""
+        )
+        raise ValueError(
+            f"{task_dir.name}: [verifier.environment] has no docker_image, so Harbor "
+            f"would build the verifier image{source} — building Dockerfiles isn't "
+            "supported, so this task can't run. Pass "
+            "--env.taskset.ignore-dockerfile to grade it on the task's image instead."
+        )
+    if environment.os != TaskOS.LINUX:
+        raise ValueError(
+            f"{task_dir.name}: separate Harbor verification supports Linux images only"
+        )
+    unsupported = [
+        field
+        for field in ("healthcheck", "mcp_servers", "skills_dir", "gpu_types", "tpu")
+        if getattr(environment, field)
+    ]
+    if unsupported:
+        raise ValueError(
+            f"{task_dir.name}: separate verifier environment fields aren't supported: "
+            + ", ".join(unsupported)
+        )
+
+    network_mode = config.verifier.network_mode or environment.network_mode
+    if (
+        network_mode == NetworkMode.ALLOWLIST
+        or config.verifier.allowed_hosts
+        or environment.allowed_hosts
+    ):
+        raise ValueError(
+            f"{task_dir.name}: verifier network allowlists aren't supported"
+        )
+
+    artifacts: list[Artifact] = []
+    entries = with_convention_entry(
+        config.artifacts, convention_source="/logs/artifacts"
+    )
+    for entry in entries:
+        if entry.service not in (None, "main"):
+            raise ValueError(
+                f"{task_dir.name}: artifact {entry.source!r} targets compose service "
+                f"{entry.service!r}, which isn't supported (no compose sidecars); this "
+                "separate-verifier task can't run"
+            )
+        if entry.destination is not None:
+            raise ValueError(f"{task_dir.name}: artifact destinations aren't supported")
+        path = PurePosixPath(entry.source)
+        if ".." in path.parts or path == PurePosixPath("/"):
+            raise ValueError(
+                f"{task_dir.name}: unsafe artifact source {entry.source!r}"
+            )
+        artifacts.append(Artifact(source=entry.source, exclude=entry.exclude or []))
+
+    fields["artifacts"] = artifacts
+    fields["verifier"] = VerifierConfig(
+        image=environment.docker_image if explicit_environment else None,
+        resources=(
+            parse_resources(environment, harbor_config.resource_multiplier)
+            if explicit_environment
+            else TaskResources()
+        ),
+        workdir=environment.workdir if explicit_environment else None,
+        fresh_copy=not explicit_environment,
+        network_access=network_mode == NetworkMode.PUBLIC,
+    )
+    fields["verifier_env"] = dict(environment.env) | dict(config.verifier.env)
+    return fields
+
+
 def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborData:
+    from harbor.models.task.config import TaskConfig as HarborTaskConfig
+
     config = tomllib.loads((task_dir / "task.toml").read_text())
+    parsed = HarborTaskConfig.model_validate(config)
+    if parsed.steps:
+        raise ValueError(f"{task_dir.name}: Harbor multi-step tasks aren't supported")
     task, meta = config.get("task", {}), config.get("metadata", {})
     authors = [Author(**a) for a in task.get("authors", [])]
     # Older registry entries stored one author in [metadata].
@@ -282,8 +727,8 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
     if harbor_config.ignore_timeouts:
         harness_timeout = scoring_timeout = None
     else:
-        harness_timeout = config.get("agent", {}).get("timeout_sec")
-        scoring_timeout = config.get("verifier", {}).get("timeout_sec")
+        harness_timeout = parsed.agent.timeout_sec
+        scoring_timeout = parsed.verifier.timeout_sec
     return HarborData(
         idx=idx,
         name=task.get("name") or task_dir.name,
@@ -295,6 +740,7 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
             harbor_config.require_image,
             harbor_config.ignore_dockerfile,
         ),
+        workdir=parsed.environment.workdir,
         timeout=TaskTimeout(
             harness=harness_timeout * harbor_config.timeout_multiplier
             if harness_timeout is not None
@@ -304,7 +750,7 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
             else None,
         ),
         resources=parse_resources(
-            config.get("environment", {}), harbor_config.resource_multiplier
+            parsed.environment, harbor_config.resource_multiplier
         ),
         keywords=task.get("keywords", []),
         authors=authors,
@@ -312,7 +758,7 @@ def parse_task(task_dir: Path, idx: int, harbor_config: HarborConfig) -> HarborD
         category=meta.get("category"),
         tags=meta.get("tags", []),
         task_dir=str(task_dir),
-        verifier_env=config.get("verifier", {}).get("env", {}),
+        **parse_verifier(task_dir, parsed, harbor_config),
     )
 
 

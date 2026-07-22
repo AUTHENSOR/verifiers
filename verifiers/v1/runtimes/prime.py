@@ -8,6 +8,7 @@ direction (a program in the sandbox reaching a host service) is the shared host-
 
 import asyncio
 import contextlib
+import io
 import logging
 import math
 import shlex
@@ -15,6 +16,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import ClassVar, Literal
 
+import httpx
 from pydantic import model_validator
 from pydantic_config import BaseConfig
 
@@ -32,6 +34,16 @@ logger = logging.getLogger(__name__)
 
 MAX_LIFETIME = 24 * 60 * 60
 """Prime's fixed cap (seconds) on any sandbox's total lifetime."""
+DOWNLOAD_ATTEMPTS = 4
+DOWNLOAD_RETRY_STATUSES = {408, 500, 502, 503, 504, 524}
+DOWNLOAD_RETRY_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ConnectError,
+    httpx.PoolTimeout,
+    httpx.ReadError,
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+)
 
 
 class PrimeConfig(BaseConfig):
@@ -91,6 +103,7 @@ class PrimeRuntime(Runtime):
         self.config = config
         self.info = PrimeRuntimeInfo(**config.model_dump())
         self._client = None
+        self._confirmed_stop_id: str | None = None
 
     @property
     def published_port(self) -> int | None:
@@ -139,6 +152,7 @@ class PrimeRuntime(Runtime):
                         **{k: v for k, v in options.items() if v is not None},
                     )
                 )
+            self._confirmed_stop_id = None
             self.info.id = sandbox.id
             # The create response says whether the platform already has the image:
             # `pending_image_build_id` set means a first-use auto-build is running and the
@@ -237,6 +251,62 @@ class PrimeRuntime(Runtime):
         except Exception as e:
             raise SandboxError(f"read {path!r}: {e}") from e
 
+    async def read_bounded(self, path: str, max_bytes: int) -> bytes:
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
+        target = (
+            path
+            if path.startswith("/")
+            else f"{self.config.workdir.rstrip('/')}/{path}"
+        )
+        try:
+            # The SDK's download_file buffers response.content. Stream from the
+            # same gateway so untrusted artifacts are capped before buffering.
+            for attempt in range(DOWNLOAD_ATTEMPTS):
+                auth = await self._client._auth_cache.get_or_refresh(self.info.id)
+                url = (
+                    f"{auth['gateway_url'].rstrip('/')}/"
+                    f"{auth['user_ns']}/{auth['job_id']}/download"
+                )
+                headers = {"Authorization": f"Bearer {auth['token']}"}
+                params = {"path": target, "sandbox_id": self.info.id}
+                buffer = io.BytesIO()
+                try:
+                    client = self._client._get_gateway_client()
+                    async with client.stream(
+                        "GET", url, headers=headers, params=params, timeout=300
+                    ) as response:
+                        response.raise_for_status()
+                        async for chunk in response.aiter_bytes(1024 * 1024):
+                            if buffer.tell() + len(chunk) > max_bytes:
+                                raise SandboxError(
+                                    f"read {path!r}: exceeds the {max_bytes} byte limit"
+                                )
+                            buffer.write(chunk)
+                    return buffer.getvalue()
+                except httpx.HTTPStatusError as error:
+                    status = error.response.status_code
+                    if status == 401 and attempt < DOWNLOAD_ATTEMPTS - 1:
+                        await self._client.clear_auth_cache()
+                        continue
+                    if status == 409 and await self._client._should_retry_409(
+                        self.info.id, error, attempt
+                    ):
+                        continue
+                    if (
+                        status not in DOWNLOAD_RETRY_STATUSES
+                        or attempt == DOWNLOAD_ATTEMPTS - 1
+                    ):
+                        raise
+                except DOWNLOAD_RETRY_ERRORS:
+                    if attempt == DOWNLOAD_ATTEMPTS - 1:
+                        raise
+                await asyncio.sleep(2**attempt)
+        except SandboxError:
+            raise
+        except Exception as e:
+            raise SandboxError(f"read {path!r}: {e}") from e
+
     async def write(self, path: str, data: bytes) -> None:
         # Upload via the gateway (multipart) — never inline the bytes on the command line
         # (a large file, e.g. a task tarball, overflows the exec command-length limit and
@@ -258,6 +328,38 @@ class PrimeRuntime(Runtime):
             )
         except Exception as e:
             raise SandboxError(f"write {path!r}: {e}") from e
+
+    async def teardown_confirmed(self) -> None:
+        """Delete the sandbox or preserve cleanup state and raise."""
+        runtime_id = self.info.id
+        if runtime_id is not None and runtime_id == self._confirmed_stop_id:
+            return
+        client = self._client
+        if client is None:
+            if runtime_id is None:
+                return
+            raise RuntimeError(
+                "prime sandbox deletion cannot be confirmed without its live client"
+            )
+        if runtime_id is None:
+            raise RuntimeError(
+                "prime sandbox deletion cannot be confirmed without a provider ID"
+            )
+        try:
+            await client.delete(runtime_id)
+        except Exception as error:
+            from prime_sandboxes import APIError
+
+            cause = error.__cause__
+            status = getattr(getattr(cause, "response", None), "status_code", None)
+            if not isinstance(error, APIError) or (
+                status != 404 and not str(error).startswith("HTTP 404:")
+            ):
+                raise
+        self._confirmed_stop_id = runtime_id
+        self._client = None
+        with contextlib.suppress(Exception):
+            await client.aclose()
 
     def cleanup(self) -> None:
         # Synchronous atexit backstop (the async client can't run once the loop is gone): delete

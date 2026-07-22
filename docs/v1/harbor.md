@@ -70,9 +70,28 @@ resource_multiplier = 2.0
 
 The `timeout_multiplier` multiplies both the agent and verifier timeout, while the `resource_multiplier` multiplies the task's CPU, memory and disk space. You might want to use these multipliers when the tasks set too tight limits and/or the agent is slow.
 
+## Separate verifier runtimes
+
+Harbor's separate verifier mode is selected directly from `task.toml`. After the agent finishes, Verifiers runs `pre_artifacts.sh` when present, collects `/logs/artifacts` and the task's declared artifacts, confirms that the agent runtime is gone, and grades in a fresh runtime on the same provider. Tests are staged from the task package and artifacts are restored at their original paths.
+
+```toml
+artifacts = [
+  "/workspace/final-output",
+  { source = "reports", exclude = ["*.tmp"] },
+]
+
+[verifier]
+environment_mode = "separate"
+
+[verifier.environment]
+docker_image = "registry.example.com/my-benchmark-verifier:latest"
+network_mode = "no-network"
+```
+
+An explicit verifier environment needs a pullable `docker_image` unless `ignore_dockerfile = true` deliberately reuses the resolved agent image when Harbor would otherwise build `tests/Dockerfile`. A mode-only separate verifier is a fresh copy of the resolved agent runtime. Docker and Prime runtimes support separate verification, including `public` and `no-network` policies.
+
+Artifact paths may be absolute or relative to the agent workdir. Filesystem transfer is limited to 256 MiB across 10,000 regular files and a 4 MiB path manifest; symlinks and special files are rejected. Compose sidecars, artifact destinations, verifier healthchecks or MCP servers, accelerator constraints, allowlist networking, Windows verifier images, and multi-step tasks are not supported.
+
 ## Shortcomings
 
-verifiers does not have parity with Harbor yet, so some features are missing and currently being worked on. The most notable missing features right now are: 
-- `no-network` support for sandbox runtimes ([Harbor Docs](https://www.harborframework.com/docs/tasks/network-policy))
-- Shared & separate verifiers ([Harbor Docs](https://www.harborframework.com/docs/tasks#verifier-environment-shared-vs-separate))
-- Multi-step tasks ([Harbor Docs](https://www.harborframework.com/docs/tasks/multi-step))
+verifiers does not have complete Harbor parity yet. The main missing features are network allowlists, shared-runtime phase switching, compose sidecars, and multi-step tasks.

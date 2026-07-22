@@ -41,6 +41,8 @@ from verifiers.v1.types import Messages, StrictBaseModel, content_text
 from verifiers.v1.utils.generic import generic_type
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager
+
     from verifiers.v1.judge import Judge
     from verifiers.v1.mcp import Toolset, User
     from verifiers.v1.runtimes import Runtime
@@ -242,6 +244,12 @@ class Task(Generic[DataT, StateT, ConfigT]):
 
     async def validate(self, runtime: Runtime) -> bool:
         return True
+
+    def scoring_runtime(
+        self, runtime: Runtime
+    ) -> AbstractAsyncContextManager[Runtime] | None:
+        """Return a context that replaces the agent runtime for task scoring."""
+        return None
 
     async def score(
         self,

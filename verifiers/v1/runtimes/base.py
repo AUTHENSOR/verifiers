@@ -15,6 +15,7 @@ from typing import ClassVar
 
 from pydantic_config import BaseConfig
 
+from verifiers.v1.errors import SandboxError
 from verifiers.v1.utils.aio import run_shielded
 
 logger = logging.getLogger(__name__)
@@ -136,6 +137,21 @@ class Runtime(ABC):
         self.stopped = True  # before the await: no new borrows once teardown begins
         await run_shielded(self.teardown())
 
+    async def stop_confirmed(self) -> None:
+        """Free the resource or raise when deletion cannot be confirmed.
+
+        Like ``stop``, confirmed teardown is shielded from cancellation and closes the
+        runtime to new borrows before its first await. Override ``teardown_confirmed``.
+        """
+        self.stopped = True
+        await run_shielded(self.teardown_confirmed())
+
+    async def teardown_confirmed(self) -> None:
+        """Provider-specific teardown that succeeds only after confirmed deletion."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support confirmed teardown"
+        )
+
     async def teardown(self) -> None:
         """Free the provisioned resource, off the event loop. Override only for teardown
         that must be async (e.g. a remote API call); `stop` shields it from cancellation.
@@ -234,6 +250,19 @@ class Runtime(ABC):
     @abstractmethod
     async def read(self, path: str) -> bytes:
         pass
+
+    async def read_bounded(self, path: str, max_bytes: int) -> bytes:
+        """Read a file while rejecting content larger than ``max_bytes``.
+
+        Streaming runtimes override this so untrusted content is bounded before it
+        reaches memory.
+        """
+        if max_bytes < 0:
+            raise ValueError("max_bytes must be non-negative")
+        data = await self.read(path)
+        if len(data) > max_bytes:
+            raise SandboxError(f"read {path!r}: exceeds the {max_bytes} byte limit")
+        return data
 
     @abstractmethod
     async def write(self, path: str, data: bytes) -> None:
