@@ -316,6 +316,7 @@ class HarborTask(Task[HarborData]):
         artifacts = self._artifacts(runtime)
         files: list[tuple[str, Path]] = []
         directories: list[str] = []
+        roots: list[str] = []
         total_bytes = 0
         for artifact in artifacts:
             source = artifact.source
@@ -345,6 +346,7 @@ class HarborTask(Task[HarborData]):
                 raise SandboxError(
                     f"Harbor artifact {source!r} must be a regular file or directory"
                 )
+            roots.append(source)
 
             paths = [source]
             if kind == "directory":
@@ -428,7 +430,7 @@ class HarborTask(Task[HarborData]):
                 host_path = staging / str(len(files))
                 await asyncio.to_thread(host_path.write_bytes, data)
                 files.append((artifact_path.as_posix(), host_path))
-        return files, directories, [artifact.source for artifact in artifacts]
+        return files, directories, roots
 
 
 def verifier_runtime_config(
