@@ -171,8 +171,8 @@ class HarborTask(Task[HarborData]):
     async def _prepare_verifier(
         self,
         runtime: Runtime,
-        files: list[tuple[str, Path]],
-        directories: list[str],
+        files: list[tuple[str, Path, str]],
+        directories: dict[str, str],
         roots: list[str],
     ) -> None:
         await self._stage_tests(runtime)
@@ -192,15 +192,40 @@ class HarborTask(Task[HarborData]):
                 {},
                 "Harbor artifact target cleanup",
             )
-        directories = list(dict.fromkeys(["/logs/artifacts", *directories]))
+        directories = {"/logs/artifacts": "755"} | directories
         await run_checked(
             runtime,
             ["mkdir", "-p", *directories],
             {},
             "Harbor artifact directory restore",
         )
-        for path, host_path in files:
+        for path, host_path, _ in files:
             await runtime.write(path, await asyncio.to_thread(host_path.read_bytes))
+        # Restore restrictive directory modes last, deepest first, so writes and chmods remain
+        # reachable while the tree is materialized.
+        mode_entries = [(path, mode) for path, _, mode in files]
+        mode_entries += sorted(
+            directories.items(),
+            key=lambda item: len(PurePosixPath(item[0]).parts),
+            reverse=True,
+        )
+        mode_manifest = f"/tmp/.vf-harbor-modes-{uuid.uuid4().hex}"
+        await runtime.write(
+            mode_manifest,
+            b"".join(f"{mode}\0{path}\0".encode() for path, mode in mode_entries),
+        )
+        await run_checked(
+            runtime,
+            [
+                "sh",
+                "-c",
+                'set -e; exec 3< "$1"; rm -f -- "$1"; xargs -0 -n 2 chmod <&3',
+                "sh",
+                mode_manifest,
+            ],
+            {},
+            "Harbor artifact permission restore",
+        )
 
     async def _stage_tests(self, runtime: Runtime) -> None:
         await runtime.write(
@@ -310,7 +335,7 @@ class HarborTask(Task[HarborData]):
 
     async def _collect_artifacts(
         self, runtime: Runtime, staging: Path
-    ) -> tuple[list[tuple[str, Path]], list[str], list[str]]:
+    ) -> tuple[list[tuple[str, Path, str]], dict[str, str], list[str]]:
         """Snapshot bounded regular files for restoration after confirmed teardown."""
         await run_checked(
             runtime,
@@ -319,8 +344,8 @@ class HarborTask(Task[HarborData]):
             "Harbor artifact staging setup",
         )
         artifacts = self._artifacts(runtime)
-        files: list[tuple[str, Path]] = []
-        directories: list[str] = []
+        files: list[tuple[str, Path, str]] = []
+        directories: dict[str, str] = {}
         roots: list[str] = []
         total_bytes = 0
         for artifact in artifacts:
@@ -331,8 +356,10 @@ class HarborTask(Task[HarborData]):
                     "-c",
                     'if [ -L "$1" ]; then printf unsupported; '
                     'elif [ ! -e "$1" ]; then printf missing; '
-                    'elif [ -f "$1" ]; then printf file; '
-                    'elif [ -d "$1" ]; then printf directory; '
+                    'elif [ -f "$1" ]; then mode=$(stat -c %a "$1") || exit; '
+                    'printf "file %s" "$mode"; '
+                    'elif [ -d "$1" ]; then mode=$(stat -c %a "$1") || exit; '
+                    'printf "directory %s" "$mode"; '
                     "else printf unsupported; fi",
                     "sh",
                     source,
@@ -344,7 +371,7 @@ class HarborTask(Task[HarborData]):
                 raise SandboxError(
                     f"Harbor artifact probe failed for {source!r}: {detail}"
                 )
-            kind = result.stdout
+            kind, _, root_mode = result.stdout.partition(" ")
             if kind == "missing":
                 continue
             if kind not in ("file", "directory"):
@@ -353,24 +380,30 @@ class HarborTask(Task[HarborData]):
                 )
             roots.append(source)
 
-            paths: list[tuple[str, bool]]
+            paths: list[tuple[str, bool, str]]
             if kind == "directory":
-                directories.append(source)
+                directories[source] = root_mode
                 manifest = f"/logs/verifier/.vf-harbor-{uuid.uuid4().hex}"
                 directory_manifest = f"{manifest}.directories"
+                mode_script = (
+                    'for path do mode=$(stat -c %a "$path") || exit; '
+                    'printf "%s\\000%s\\000" "$mode" "$path"; done'
+                )
                 listed = await runtime.run(
                     [
                         "sh",
                         "-c",
                         'find "$1" -mindepth 1 ! -type d ! -type f '
                         '-print -quit > "$4" && [ ! -s "$4" ] && '
-                        'find "$1" -mindepth 1 -type d -print0 > "$3" && '
-                        'find "$1" -type f -print0 > "$2"',
+                        'find "$1" -mindepth 1 -type d '
+                        '-exec sh -c "$5" sh {} + > "$3" && '
+                        'find "$1" -type f -exec sh -c "$5" sh {} + > "$2"',
                         "sh",
                         source,
                         manifest,
                         directory_manifest,
                         f"{manifest}.bad",
+                        mode_script,
                     ],
                     {},
                 )
@@ -399,26 +432,31 @@ class HarborTask(Task[HarborData]):
                         {},
                     )
                 try:
-                    paths = [
-                        (value.decode(), False)
-                        for value in raw.rstrip(b"\0").split(b"\0")
-                        if value
+                    manifests = [
+                        (
+                            value.rstrip(b"\0").split(b"\0") if value else [],
+                            is_directory,
+                        )
+                        for value, is_directory in (
+                            (raw, False),
+                            (directory_raw, True),
+                        )
                     ]
-                    paths += [
-                        (value.decode(), True)
-                        for value in directory_raw.rstrip(b"\0").split(b"\0")
-                        if value
+                    paths = [
+                        (path.decode(), is_directory, mode.decode())
+                        for values, is_directory in manifests
+                        for mode, path in zip(values[::2], values[1::2], strict=True)
                     ]
                 except UnicodeDecodeError as exc:
                     raise SandboxError(
                         f"Harbor artifact directory {source!r} has a non-UTF-8 path"
                     ) from exc
             else:
-                paths = [(source, False)]
+                paths = [(source, False, root_mode)]
 
             root = PurePosixPath(source)
-            selected: list[PurePosixPath] = []
-            for path, is_directory in paths:
+            selected: list[tuple[PurePosixPath, str]] = []
+            for path, is_directory, mode in paths:
                 artifact_path = PurePosixPath(path)
                 if (
                     not artifact_path.is_absolute()
@@ -430,37 +468,35 @@ class HarborTask(Task[HarborData]):
                     )
                 if kind == "directory" and artifact.exclude:
                     relative = artifact_path.relative_to(root).as_posix()
+                    parts = PurePosixPath(relative).parts
+                    # GNU tar excludes are unanchored and also apply to parent directories.
                     candidates = [
-                        relative,
-                        *[
-                            parent.as_posix()
-                            for parent in PurePosixPath(relative).parents
-                            if parent.as_posix() != "."
-                        ],
+                        "/".join(parts[start:]) for start in range(len(parts))
                     ]
                     if any(
                         fnmatch(candidate, pattern)
+                        or fnmatch(candidate, f"{pattern}/*")
                         for candidate in candidates
                         for pattern in artifact.exclude
                     ):
                         continue
                 if is_directory:
-                    directories.append(artifact_path.as_posix())
+                    directories[artifact_path.as_posix()] = mode
                 else:
-                    selected.append(artifact_path)
+                    selected.append((artifact_path, mode))
 
             if len(files) + len(selected) > MAX_ARTIFACT_FILES:
                 raise SandboxError(
                     f"Harbor artifacts exceed the {MAX_ARTIFACT_FILES:,} file limit"
                 )
-            for artifact_path in selected:
+            for artifact_path, mode in selected:
                 data = await runtime.read_bounded(
                     artifact_path.as_posix(), MAX_ARTIFACT_BYTES - total_bytes
                 )
                 total_bytes += len(data)
                 host_path = staging / str(len(files))
                 await asyncio.to_thread(host_path.write_bytes, data)
-                files.append((artifact_path.as_posix(), host_path))
+                files.append((artifact_path.as_posix(), host_path, mode))
         return files, directories, roots
 
 
